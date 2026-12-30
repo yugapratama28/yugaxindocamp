@@ -407,10 +407,27 @@ local function safeLineClear()
 	end
 end
 
--- Instant ProximityPrompt (Treasure / Chest / Interactables hold 0s)
+-- Fast / Instant ProximityPrompt (Diving safe bypass > 0.50s, others 0s)
 local PromptCtrl = {
 	orig = setmetatable({}, { __mode = "k" }),
 }
+
+function PromptCtrl.isDivingPrompt(p)
+	local spots = Workspace:FindFirstChild("DivingSpots")
+	if spots and p:IsDescendantOf(spots) then
+		return true
+	end
+	local cur = p
+	for _ = 1, 3 do
+		if not cur then break end
+		if CollectionService:HasTag(cur, "DivingSpot") then
+			return true
+		end
+		cur = cur.Parent
+	end
+	local act = string.upper(tostring(p.ActionText or ""))
+	return act == "PICK UP"
+end
 
 function PromptCtrl.applyPrompt(p)
 	if not CFG.InstantPrompt then return end
@@ -418,8 +435,17 @@ function PromptCtrl.applyPrompt(p)
 		if PromptCtrl.orig[p] == nil then
 			PromptCtrl.orig[p] = p.HoldDuration
 		end
-		if p.HoldDuration ~= 0 then
-			p.HoldDuration = 0
+		local origDur = PromptCtrl.orig[p]
+		local target = 0
+		if PromptCtrl.isDivingPrompt(p) and origDur > 0 then
+			if origDur >= 2.2 then
+				target = math.max(origDur - 0.42, 0.56)
+			else
+				target = math.min(origDur, 0.56)
+			end
+		end
+		if math.abs(p.HoldDuration - target) > 0.001 then
+			p.HoldDuration = target
 		end
 	end
 end
@@ -1192,7 +1218,7 @@ makeCompactToggle(0.51, 168, 0.49, "Anti-AFK", CFG.AntiAFK, function(v)
 	CFG.AntiAFK = v
 end)
 
-makeCompactToggle(0.00, 210, 1.00, "Instant Prompt (Hold 0s)", CFG.InstantPrompt, function(v)
+makeCompactToggle(0.00, 210, 1.00, "Fast Prompt (Diving Bypass)", CFG.InstantPrompt, function(v)
 	CFG.InstantPrompt = v
 	if v then
 		PromptCtrl.applyAll()
