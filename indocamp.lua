@@ -8,6 +8,8 @@ local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local VirtualUser = game:GetService("VirtualUser")
 local CollectionService = game:GetService("CollectionService")
+local ProximityPromptService = game:GetService("ProximityPromptService")
+local Workspace = game:GetService("Workspace")
 local CoreGui = game:GetService("CoreGui")
 
 local LP = Players.LocalPlayer
@@ -72,6 +74,7 @@ local CFG = {
 	PreCast = false,
 	SkipCutscene = true,
 	Humanize = true,
+	InstantPrompt = true,
 	AntiAFK = true,
 	AutoSellFull = true,
 	BlinkSell = false,
@@ -402,6 +405,56 @@ local function safeLineClear()
 	if LineFx then
 		pcall(LineFx.clear, LP)
 	end
+end
+
+-- Instant ProximityPrompt (Treasure / Chest / Interactables hold 0s)
+local PromptCtrl = {
+	orig = setmetatable({}, { __mode = "k" }),
+}
+
+function PromptCtrl.applyPrompt(p)
+	if not CFG.InstantPrompt then return end
+	if typeof(p) == "Instance" and p:IsA("ProximityPrompt") then
+		if PromptCtrl.orig[p] == nil then
+			PromptCtrl.orig[p] = p.HoldDuration
+		end
+		if p.HoldDuration ~= 0 then
+			p.HoldDuration = 0
+		end
+	end
+end
+
+function PromptCtrl.applyAll()
+	if not CFG.InstantPrompt then return end
+	for _, d in ipairs(Workspace:GetDescendants()) do
+		if d:IsA("ProximityPrompt") then
+			PromptCtrl.applyPrompt(d)
+		end
+	end
+end
+
+function PromptCtrl.restoreAll()
+	for p, origDur in pairs(PromptCtrl.orig) do
+		if p and p.Parent and typeof(origDur) == "number" then
+			pcall(function() p.HoldDuration = origDur end)
+		end
+	end
+end
+
+addConn(Workspace.DescendantAdded:Connect(function(d)
+	if STATE.Alive and CFG.InstantPrompt and d:IsA("ProximityPrompt") then
+		task.defer(PromptCtrl.applyPrompt, d)
+	end
+end))
+
+addConn(ProximityPromptService.PromptShown:Connect(function(p)
+	if STATE.Alive and CFG.InstantPrompt then
+		PromptCtrl.applyPrompt(p)
+	end
+end))
+
+if CFG.InstantPrompt then
+	task.defer(PromptCtrl.applyAll)
 end
 
 -- Simulate a 100% valid winning FightPlay run + FightLog buffer
@@ -927,7 +980,7 @@ sg.Parent = parentGui
 
 local panel = Instance.new("Frame")
 panel.Name = "MainPanel"
-panel.Size = UDim2.fromOffset(316, 404)
+panel.Size = UDim2.fromOffset(316, 444)
 panel.Position = UDim2.fromOffset(24, 110)
 panel.BackgroundColor3 = PAL.BgDark
 panel.BorderSizePixel = 0
@@ -1139,10 +1192,19 @@ makeCompactToggle(0.51, 168, 0.49, "Anti-AFK", CFG.AntiAFK, function(v)
 	CFG.AntiAFK = v
 end)
 
+makeCompactToggle(0.00, 210, 1.00, "Instant Prompt (Hold 0s)", CFG.InstantPrompt, function(v)
+	CFG.InstantPrompt = v
+	if v then
+		PromptCtrl.applyAll()
+	else
+		PromptCtrl.restoreAll()
+	end
+end)
+
 -- Action bar: Speed Preset | Sell All | Reset
 local modeBtn = Instance.new("TextButton", body)
 modeBtn.Size = UDim2.new(0.49, 0, 0, 32)
-modeBtn.Position = UDim2.fromOffset(0, 212)
+modeBtn.Position = UDim2.fromOffset(0, 252)
 modeBtn.BackgroundColor3 = Color3.fromRGB(42, 58, 74)
 modeBtn.Font = Enum.Font.GothamBold
 modeBtn.TextSize = 11
@@ -1168,7 +1230,7 @@ end)
 
 local sellBtn = Instance.new("TextButton", body)
 sellBtn.Size = UDim2.new(0.245, 0, 0, 32)
-sellBtn.Position = UDim2.new(0.51, 0, 0, 212)
+sellBtn.Position = UDim2.new(0.51, 0, 0, 252)
 sellBtn.BackgroundColor3 = Color3.fromRGB(58, 78, 66)
 sellBtn.Font = Enum.Font.GothamBold
 sellBtn.Text = "Sell All"
@@ -1182,7 +1244,7 @@ end)
 
 local resetBtn = Instance.new("TextButton", body)
 resetBtn.Size = UDim2.new(0.225, 0, 0, 32)
-resetBtn.Position = UDim2.new(0.775, 0, 0, 212)
+resetBtn.Position = UDim2.new(0.775, 0, 0, 252)
 resetBtn.BackgroundColor3 = PAL.NoseDark
 resetBtn.Font = Enum.Font.GothamBold
 resetBtn.Text = "Reset"
@@ -1205,7 +1267,7 @@ end)
 -- Live Status Console
 local statusBox = Instance.new("Frame", body)
 statusBox.Size = UDim2.new(1, 0, 0, 88)
-statusBox.Position = UDim2.fromOffset(0, 252)
+statusBox.Position = UDim2.fromOffset(0, 292)
 statusBox.BackgroundColor3 = PAL.ConsoleBg
 statusBox.BorderSizePixel = 0
 Instance.new("UICorner", statusBox).CornerRadius = UDim.new(0, 9)
@@ -1249,7 +1311,7 @@ local minimized = false
 minBtn.MouseButton1Click:Connect(function()
 	minimized = not minimized
 	body.Visible = not minimized
-	panel.Size = if minimized then UDim2.fromOffset(316, 50) else UDim2.fromOffset(316, 404)
+	panel.Size = if minimized then UDim2.fromOffset(316, 50) else UDim2.fromOffset(316, 444)
 	minBtn.Text = if minimized then "+" else "-"
 end)
 
@@ -1260,6 +1322,7 @@ local function cleanup()
 	STATE.PendingToken = STATE.PendingToken + 1
 	safeLineClear()
 	AnimCtrl.clearTracks()
+	PromptCtrl.restoreAll()
 	if FightDriver and origFightStart then
 		pcall(function() FightDriver.start = origFightStart end)
 	end
