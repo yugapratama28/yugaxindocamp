@@ -15,8 +15,8 @@ local CoreGui = game:GetService("CoreGui")
 local LP = Players.LocalPlayer
 local PlayerGui = LP:WaitForChild("PlayerGui")
 
--- Locate FishingService RemoteEvent (freyzs7_net)
-local function findFishingRemote()
+-- Locate service RemoteEvents (freyzs7_net)
+local function findServiceRemote(serviceName)
 	local pkg = ReplicatedStorage:WaitForChild("Packages", 10)
 	local idx = pkg and pkg:FindFirstChild("_Index")
 	if idx then
@@ -24,8 +24,8 @@ local function findFishingRemote()
 			if child.Name:find("freyzs7_net") then
 				local net = child:FindFirstChild("net")
 				local rem = net and net:FindFirstChild("_remotes")
-				local fs = rem and rem:FindFirstChild("FishingService")
-				local ev = fs and fs:FindFirstChild("RemoteEvent")
+				local srv = rem and rem:FindFirstChild(serviceName)
+				local ev = srv and srv:FindFirstChild("RemoteEvent")
 				if ev and ev:IsA("RemoteEvent") then
 					return ev
 				end
@@ -35,8 +35,9 @@ local function findFishingRemote()
 	return nil
 end
 
-local FishRemote = findFishingRemote()
+local FishRemote = findServiceRemote("FishingService")
 assert(FishRemote, "[yugaxindocamp] FishingService RemoteEvent tidak ditemukan!")
+local DivingRemote = findServiceRemote("DivingService")
 
 -- Pure stateless modules (safe even if executor isolates require cache)
 local SharedModules = ReplicatedStorage:WaitForChild("Shared"):WaitForChild("Modules")
@@ -75,6 +76,7 @@ local CFG = {
 	SkipCutscene = true,
 	Humanize = true,
 	InstantPrompt = true,
+	DivingHold = 0.68,    -- server PICK_HOLD(1.0) - slack(0.5) = 0.50 + ping buffer
 	AntiAFK = true,
 	AutoSellFull = true,
 	BlinkSell = false,
@@ -407,7 +409,7 @@ local function safeLineClear()
 	end
 end
 
--- Fast / Instant ProximityPrompt (Diving safe bypass > 0.50s, others 0s)
+-- Fast / Instant ProximityPrompt (Diving safe bypass > 0.50s + auto-adapt, others 0s)
 local PromptCtrl = {
 	orig = setmetatable({}, { __mode = "k" }),
 }
@@ -439,9 +441,9 @@ function PromptCtrl.applyPrompt(p)
 		local target = 0
 		if PromptCtrl.isDivingPrompt(p) and origDur > 0 then
 			if origDur >= 2.2 then
-				target = math.max(origDur - 0.42, 0.56)
+				target = math.max(origDur - 0.35, CFG.DivingHold)
 			else
-				target = math.min(origDur, 0.56)
+				target = math.min(origDur, CFG.DivingHold)
 			end
 		end
 		if math.abs(p.HoldDuration - target) > 0.001 then
@@ -478,6 +480,17 @@ addConn(ProximityPromptService.PromptShown:Connect(function(p)
 		PromptCtrl.applyPrompt(p)
 	end
 end))
+
+if DivingRemote then
+	addConn(DivingRemote.OnClientEvent:Connect(function(ev)
+		if not STATE.Alive or not CFG.InstantPrompt then return end
+		if ev == "slipped" then
+			CFG.DivingHold = math.min(CFG.DivingHold + 0.06, 0.96)
+			PromptCtrl.applyAll()
+			STATE.LastInfo = string.format("Diving slipped -> Auto naik %.2fs", CFG.DivingHold)
+		end
+	end))
+end
 
 if CFG.InstantPrompt then
 	task.defer(PromptCtrl.applyAll)
