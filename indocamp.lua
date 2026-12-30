@@ -44,11 +44,17 @@ local FightLog = require(SharedModules:WaitForChild("FightLog"))
 local FishCodec = require(SharedModules:WaitForChild("FishCodec"))
 local FishRules = require(SharedModules:WaitForChild("FishRules"))
 local HotbarRules = require(SharedModules:WaitForChild("HotbarRules"))
+local CastRules = require(SharedModules:WaitForChild("CastRules"))
+local Playable = require(SharedModules:WaitForChild("Playable"))
+local RodMoves = require(SharedModules:WaitForChild("RodMoves"))
 
--- Optional FightDriver hook (only affects UI if require shares cache)
-local FightDriver = nil
+-- Optional visual / UI modules
+local FightDriver, LineFx = nil, nil
 pcall(function()
 	FightDriver = require(ReplicatedStorage.Game.Features.Services.Fishing.FightDriver)
+end)
+pcall(function()
+	LineFx = require(ReplicatedStorage.Game.Features.Services.Fishing.LineFx)
 end)
 
 if FightDriver and not _G.__IndoCampOrigFightStart then
@@ -65,6 +71,7 @@ local CFG = {
 	SkipMinigame = true,
 	PreCast = false,
 	SkipCutscene = true,
+	Humanize = true,
 	AntiAFK = true,
 	AutoSellFull = true,
 	BlinkSell = false,
@@ -103,6 +110,8 @@ local STATE = {
 	HandledBites = {},
 	PendingToken = 0,
 	CastingLock = false,
+	AnchorDir = nil,
+	AnchorPos = nil,
 	LastInfo = "Siap digunakan!",
 	Connections = {},
 }
@@ -151,18 +160,248 @@ local function ensureRodEquipped()
 	return false
 end
 
-local function getCastDirection()
+local function getCastDirection(applyJitter)
 	local char = LP.Character
 	local hrp = char and char:FindFirstChild("HumanoidRootPart")
+	local base = Vector3.new(0, 0, -1)
 	if hrp and hrp:IsA("BasePart") then
-		local lv = hrp.CFrame.LookVector
-		local flat = Vector3.new(lv.X, 0, lv.Z)
-		if flat.Magnitude > 0.001 then
-			return flat.Unit
+		if STATE.AnchorDir and STATE.AnchorPos and (hrp.Position - STATE.AnchorPos).Magnitude <= 1.5 then
+			base = STATE.AnchorDir
+		else
+			local lv = hrp.CFrame.LookVector
+			local flat = Vector3.new(lv.X, 0, lv.Z)
+			base = if flat.Magnitude > 0.001 then flat.Unit else lv
+			STATE.AnchorDir = base
+			STATE.AnchorPos = hrp.Position
 		end
-		return lv
 	end
-	return Vector3.new(0, 0, -1)
+	if applyJitter and CFG.Humanize then
+		local deg = math.random(-55, 55) / 10
+		local okTurn, turned = pcall(CastRules.turned, base, deg)
+		if okTurn and typeof(turned) == "Vector3" and turned.Magnitude > 0.001 then
+			return turned.Unit
+		end
+	end
+	return base
+end
+
+-- Native Rod + Player Animation Controller (replicates to other players via Humanoid.Animator)
+local AnimCtrl = {
+	tool = nil,
+	tracks = {},
+	current = nil,
+	pullTrack = nil,
+	step = nil,
+	seq = 0,
+	pullSeq = 0,
+}
+
+function AnimCtrl.clearTracks()
+	AnimCtrl.seq = AnimCtrl.seq + 1
+	AnimCtrl.pullSeq = AnimCtrl.pullSeq + 1
+	AnimCtrl.current = nil
+	AnimCtrl.pullTrack = nil
+	AnimCtrl.step = nil
+	for _, pair in pairs(AnimCtrl.tracks) do
+		if pair.player then
+			pcall(function() pair.player:Stop(0); pair.player:Destroy() end)
+		end
+		if pair.rod then
+			pcall(function() pair.rod:Stop(0); pair.rod:Destroy() end)
+		end
+	end
+	table.clear(AnimCtrl.tracks)
+end
+
+local function loadAnimTrack(animator, folder, moveName)
+	if not animator or not folder then return nil end
+	local anim = folder:FindFirstChild(moveName)
+	if not (anim and anim:IsA("Animation")) then return nil end
+	local okPlay, playable = pcall(Playable.of, anim)
+	local target = if okPlay and playable then playable else anim
+	local okLoad, track = pcall(animator.LoadAnimation, animator, target)
+	if okLoad and track then
+		return track
+	end
+	return nil
+end
+
+function AnimCtrl.getTool()
+	local char = LP.Character
+	local tool = char and char:FindFirstChildOfClass("Tool")
+	if not isToolRod(tool) then tool = nil end
+	if tool ~= AnimCtrl.tool then
+		AnimCtrl.clearTracks()
+		AnimCtrl.tool = tool
+	end
+	return tool
+end
+
+function AnimCtrl.hasMove(moveName)
+	local tool = AnimCtrl.tool
+	if not tool then return false end
+	local anims = tool:FindFirstChild("Animations")
+	if anims and anims:FindFirstChild(moveName) then return true end
+	local rig = tool:FindFirstChild("Rig")
+	local rigAnims = rig and rig:FindFirstChild("Animations")
+	return rigAnims ~= nil and rigAnims:FindFirstChild(moveName) ~= nil
+end
+
+function AnimCtrl.pairOf(moveName)
+	local cached = AnimCtrl.tracks[moveName]
+	if cached then return cached end
+	local tool = AnimCtrl.tool
+	if not tool then return nil end
+
+	local char = LP.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	local pAnim = hum and (hum:FindFirstChildOfClass("Animator") or Instance.new("Animator", hum))
+
+	local rig = tool:FindFirstChild("Rig")
+	local ac = rig and rig:FindFirstChildOfClass("AnimationController")
+	local rAnim = ac and ac:FindFirstChildOfClass("Animator")
+
+	local pair = {
+		player = loadAnimTrack(pAnim, tool:FindFirstChild("Animations"), moveName),
+		rod = loadAnimTrack(rAnim, rig and rig:FindFirstChild("Animations"), moveName),
+	}
+	if pair.player or pair.rod then
+		AnimCtrl.tracks[moveName] = pair
+		return pair
+	end
+	return nil
+end
+
+function AnimCtrl.set(stepName)
+	local tool = AnimCtrl.getTool()
+	if not tool then return end
+	local stepDef = RodMoves.STEPS[stepName]
+	if not stepDef then return end
+	local moveName = RodMoves.pick(stepName, AnimCtrl.hasMove)
+	local pair = if moveName then AnimCtrl.pairOf(moveName) else nil
+	local lead = if pair then (pair.player or pair.rod) else nil
+
+	if AnimCtrl.step == stepName and AnimCtrl.current == pair and lead and lead.IsPlaying and stepDef.looped then
+		return
+	end
+
+	AnimCtrl.seq = AnimCtrl.seq + 1
+	local mySeq = AnimCtrl.seq
+	AnimCtrl.step = stepName
+	AnimCtrl.pullSeq = AnimCtrl.pullSeq + 1
+
+	if AnimCtrl.pullTrack then
+		local pt = AnimCtrl.pullTrack
+		AnimCtrl.pullTrack = nil
+		if pt.player then pcall(function() pt.player:Stop(0.15) end) end
+		if pt.rod then pcall(function() pt.rod:Stop(0.15) end) end
+	end
+
+	if AnimCtrl.current and AnimCtrl.current ~= pair then
+		local old = AnimCtrl.current
+		if old.player then pcall(function() old.player:Stop(0.15) end) end
+		if old.rod then pcall(function() old.rod:Stop(0.15) end) end
+	end
+
+	if not pair or not lead then
+		AnimCtrl.current = nil
+		if stepDef.after then
+			AnimCtrl.set(stepDef.after)
+		end
+		return
+	end
+
+	AnimCtrl.current = pair
+	local prio = Enum.AnimationPriority[stepDef.priority]
+	if pair.player then
+		pcall(function()
+			pair.player.Looped = stepDef.looped
+			pair.player.Priority = prio
+			pair.player:Play(0.15)
+		end)
+	end
+	if pair.rod then
+		pcall(function()
+			pair.rod.Looped = stepDef.looped
+			pair.rod.Priority = prio
+			pair.rod:Play(0.15)
+		end)
+	end
+
+	if stepDef.after then
+		local function onward()
+			if STATE.Alive and AnimCtrl.seq == mySeq then
+				AnimCtrl.set(stepDef.after)
+			end
+		end
+		lead.Stopped:Once(onward)
+		if lead.Length > 0.3 then
+			task.delay(lead.Length - 0.15, onward)
+		end
+	end
+end
+
+function AnimCtrl.pull(dir)
+	local tool = AnimCtrl.getTool()
+	if not tool or AnimCtrl.step ~= "reel" or not AnimCtrl.current then return end
+	local moveName = RodMoves.PULLS[dir]
+	if not moveName or not AnimCtrl.hasMove(moveName) then return end
+	local pair = AnimCtrl.pairOf(moveName)
+	if not pair then return end
+
+	local pullCfg = RodMoves.PULL
+	if AnimCtrl.pullTrack and AnimCtrl.pullTrack ~= pair then
+		local old = AnimCtrl.pullTrack
+		local fade = (pullCfg.fadeIn + pullCfg.fadeOut) * 0.5
+		if old.player then pcall(function() old.player:Stop(fade) end) end
+		if old.rod then pcall(function() old.rod:Stop(fade) end) end
+	end
+
+	local prio = Enum.AnimationPriority[pullCfg.priority]
+	local function startPull(tr, baseTr)
+		if not tr then return end
+		if AnimCtrl.pullTrack == pair and tr.IsPlaying then return end
+		pcall(function()
+			tr.Looped = true
+			tr.Priority = prio
+			tr:Play(pullCfg.fadeIn)
+			if baseTr and baseTr.IsPlaying and tr.Length > 0 then
+				tr.TimePosition = baseTr.TimePosition % tr.Length
+			end
+		end)
+	end
+	startPull(pair.player, AnimCtrl.current.player)
+	startPull(pair.rod, AnimCtrl.current.rod)
+
+	AnimCtrl.pullTrack = pair
+	AnimCtrl.pullSeq = AnimCtrl.pullSeq + 1
+	local pSeq = AnimCtrl.pullSeq
+	task.delay(pullCfg.fadeIn + pullCfg.hold, function()
+		if AnimCtrl.pullSeq == pSeq and AnimCtrl.pullTrack then
+			local pt = AnimCtrl.pullTrack
+			AnimCtrl.pullTrack = nil
+			if pt.player then pcall(function() pt.player:Stop(pullCfg.fadeOut) end) end
+			if pt.rod then pcall(function() pt.rod:Stop(pullCfg.fadeOut) end) end
+		end
+	end)
+end
+
+local function safeLineCast(pos)
+	if LineFx and typeof(pos) == "Vector3" then
+		pcall(LineFx.cast, LP, pos)
+	end
+end
+
+local function safeLinePlace(pos)
+	if LineFx and typeof(pos) == "Vector3" then
+		pcall(LineFx.place, LP, pos)
+	end
+end
+
+local function safeLineClear()
+	if LineFx then
+		pcall(LineFx.clear, LP)
+	end
 end
 
 -- Simulate a 100% valid winning FightPlay run + FightLog buffer
@@ -216,6 +455,7 @@ local CAST_FAIL_MSG = {
 	anchor = "Turunkan jangkar (G) dulu!",
 	land = "Hadapkan karakter ke arah air!",
 	full = "Tas ikan penuh! Jual ikan dulu",
+	busy = "Masih ada kail aktif di air",
 	state = "Tidak bisa mancing sekarang",
 }
 
@@ -315,6 +555,30 @@ local function handleBite(castId, fightCfg)
 	STATE.LastSkipDur = waitDur
 	STATE.LastInfo = string.format("Skip (%s %.2fs)", CFG.SkipPreset, waitDur)
 
+	AnimCtrl.set("bite")
+
+	-- Animate line & natural left/right pulls during skip fight window
+	task.spawn(function()
+		local basePos = STATE.BobberPos or Vector3.new(0, 0, 0)
+		local dir = getCastDirection(false)
+		local rightVec = Vector3.new(-dir.Z, 0, dir.X)
+		local lastPull = 0
+		local pullFlip = true
+		local tFight = os.clock()
+		while STATE.Alive and STATE.PendingToken == token and STATE.Stage == "fighting" do
+			local el = os.clock() - tFight
+			local sway = math.sin(el * 5.2) * 3.2
+			local tug = math.abs(math.sin(el * 2.8)) * 1.4
+			safeLinePlace(basePos + rightVec * sway - dir * tug)
+			if CFG.Humanize and el > 0.25 and el - lastPull > 0.48 then
+				lastPull = el
+				pullFlip = not pullFlip
+				AnimCtrl.pull(if pullFlip then "L" else "R")
+			end
+			task.wait(0.06)
+		end
+	end)
+
 	task.delay(waitDur, function()
 		if not STATE.Alive or STATE.PendingToken ~= token then
 			return
@@ -327,8 +591,9 @@ local function handleBite(castId, fightCfg)
 
 		if CFG.PreCast and CFG.AutoFish and not STATE.SellingLock and tryCast then
 			STATE.CastId = nil
+			safeLineClear()
 			setStage("idle")
-			task.delay(0.015, tryCast)
+			task.delay(0.02, tryCast)
 		end
 	end)
 end
@@ -343,12 +608,16 @@ addConn(FishRemote.OnClientEvent:Connect(function(ev, a, b, c)
 			STATE.CastId = c
 			STATE.BobberPos = b
 			setStage("waiting")
+			AnimCtrl.set("cast")
+			safeLineCast(b)
 			STATE.LastInfo = "Menunggu ikan makan..."
 		else
 			STATE.CastId = nil
 			STATE.BobberPos = nil
 			STATE.LastCastRejectAt = os.clock()
 			setStage("idle")
+			AnimCtrl.set("hold")
+			safeLineClear()
 			local why = tostring(b or "state")
 			STATE.LastInfo = CAST_FAIL_MSG[why] or ("Cast ditolak: " .. why)
 			if why == "full" and CFG.AutoSellFull then
@@ -360,7 +629,7 @@ addConn(FishRemote.OnClientEvent:Connect(function(ev, a, b, c)
 		if type(b) == "table" and typeof(STATE.BobberPos) ~= "Vector3" then
 			local char = LP.Character
 			local hrp = char and char:FindFirstChild("HumanoidRootPart")
-			if hrp then STATE.BobberPos = hrp.Position + getCastDirection() * 15 end
+			if hrp then STATE.BobberPos = hrp.Position + getCastDirection(false) * 15 end
 		end
 		handleBite(castId, fightCfg)
 	elseif ev == "caught" then
@@ -370,6 +639,9 @@ addConn(FishRemote.OnClientEvent:Connect(function(ev, a, b, c)
 		if STATE.CycleStartAt > 0 then
 			STATE.LastTotalDur = os.clock() - STATE.CycleStartAt
 		end
+
+		safeLineClear()
+		AnimCtrl.set("caught")
 
 		local fishText = "Ikan"
 		local unpacked = FishCodec.unpack(packedFish)
@@ -397,7 +669,12 @@ addConn(FishRemote.OnClientEvent:Connect(function(ev, a, b, c)
 			STATE.CastId = nil
 			setStage("idle")
 			if CFG.AutoFish and tryCast then
-				task.defer(tryCast)
+				local postWait = if CFG.Humanize then math.random(22, 42) / 100 else 0
+				if postWait > 0 then
+					task.delay(postWait, tryCast)
+				else
+					task.defer(tryCast)
+				end
 			end
 		end
 	elseif ev == "sold" then
@@ -422,6 +699,8 @@ addConn(FishRemote.OnClientEvent:Connect(function(ev, a, b, c)
 	elseif ev == "lost" then
 		local castId = a
 		STATE.Lost = STATE.Lost + 1
+		safeLineClear()
+		AnimCtrl.set("hold")
 		if STATE.BypassCastIds[castId] then
 			CFG.BypassScale = math.min(CFG.BypassScale + 0.015, 0.94)
 			STATE.LastInfo = "Terlalu cepat -> Auto naik " .. string.format("%.3fx", CFG.BypassScale)
@@ -461,12 +740,38 @@ tryCast = function()
 		STATE.CastingLock = false
 		return
 	end
-	local dir = getCastDirection()
+
+	setStage("casting")
+	local char = LP.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	local hrp = char and char:FindFirstChild("HumanoidRootPart")
+	local isSeated = hum ~= nil and hum.SeatPart ~= nil
+
+	local dir = getCastDirection(true)
+
+	-- Natural windup & subtle body shift so character looks alive to observers
+	if CFG.Humanize then
+		STATE.LastInfo = "Mengayun joran..."
+		if hrp and hrp:IsA("BasePart") and not isSeated and dir.Magnitude > 0.001 then
+			pcall(function()
+				hrp.CFrame = hrp.CFrame:Lerp(CFrame.lookAt(hrp.Position, hrp.Position + dir), 0.35)
+			end)
+		end
+		AnimCtrl.set("precast")
+		local windup = math.random(24, 42) / 100
+		task.wait(windup)
+		if not STATE.Alive or not CFG.AutoFish or STATE.Stage ~= "casting" then
+			AnimCtrl.set("hold")
+			STATE.CastingLock = false
+			return
+		end
+	end
+
+	local power = if CFG.Humanize then (0.915 + math.random() * 0.075) else CFG.CastPower
 	STATE.CycleStartAt = os.clock()
 	STATE.CastSentAt = STATE.CycleStartAt
-	setStage("casting")
 	STATE.LastInfo = "Melempar pancingan..."
-	FishRemote:FireServer("cast", CFG.CastPower, dir, false)
+	FishRemote:FireServer("cast", power, dir, false)
 	STATE.CastingLock = false
 end
 
@@ -790,11 +1095,18 @@ end
 -- 2-column grid of sleek toggles
 makeCompactToggle(0.00, 42, 0.49, "Auto Fish", CFG.AutoFish, function(v)
 	CFG.AutoFish = v
-	if not v and STATE.Stage == "waiting" and STATE.CastId then
-		pcall(function() FishRemote:FireServer("reel", STATE.CastId) end)
+	if v then
+		STATE.AnchorDir = nil
+		STATE.AnchorPos = nil
+	else
+		STATE.AnchorDir = nil
+		STATE.AnchorPos = nil
+		if STATE.Stage == "waiting" and STATE.CastId then
+			pcall(function() FishRemote:FireServer("reel", STATE.CastId) end)
+		end
 		STATE.CastId = nil
-		setStage("idle")
-	elseif not v then
+		safeLineClear()
+		AnimCtrl.set("hold")
 		setStage("idle")
 	end
 end)
@@ -819,7 +1131,11 @@ makeCompactToggle(0.51, 126, 0.49, "Blink Sell", CFG.BlinkSell, function(v)
 	CFG.BlinkSell = v
 end)
 
-makeCompactToggle(0.00, 168, 1.00, "Anti-AFK (Anti Kick Idle)", CFG.AntiAFK, function(v)
+makeCompactToggle(0.00, 168, 0.49, "Humanize", CFG.Humanize, function(v)
+	CFG.Humanize = v
+end)
+
+makeCompactToggle(0.51, 168, 0.49, "Anti-AFK", CFG.AntiAFK, function(v)
 	CFG.AntiAFK = v
 end)
 
@@ -880,6 +1196,8 @@ resetBtn.MouseButton1Click:Connect(function()
 		pcall(function() FishRemote:FireServer("reel", STATE.CastId) end)
 	end
 	STATE.CastId = nil
+	safeLineClear()
+	AnimCtrl.set("hold")
 	setStage("idle")
 	STATE.LastInfo = "State di-reset ke idle"
 end)
@@ -940,6 +1258,8 @@ local function cleanup()
 	STATE.Alive = false
 	CFG.AutoFish = false
 	STATE.PendingToken = STATE.PendingToken + 1
+	safeLineClear()
+	AnimCtrl.clearTracks()
 	if FightDriver and origFightStart then
 		pcall(function() FightDriver.start = origFightStart end)
 	end
